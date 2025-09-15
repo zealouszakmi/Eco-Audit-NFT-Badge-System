@@ -13,9 +13,16 @@
 (define-constant ERR-AUDITOR-NOT-FOUND (err u106))
 (define-constant ERR-INVALID-BADGE-TYPE (err u107))
 (define-constant ERR-INSUFFICIENT-SCORE (err u108))
+(define-constant ERR-CHALLENGE-NOT-FOUND (err u109))
+(define-constant ERR-CHALLENGE-EXPIRED (err u110))
+(define-constant ERR-CHALLENGE-ALREADY-RESOLVED (err u111))
+(define-constant ERR-INVALID-CHALLENGE (err u112))
+(define-constant ERR-NOT-BADGE-OWNER (err u113))
 
 (define-data-var last-badge-id uint u0)
 (define-data-var total-audits uint u0)
+(define-data-var last-challenge-id uint u0)
+(define-data-var challenge-period uint u1008)
 
 (define-map auditors
     principal
@@ -74,6 +81,36 @@
     }
 )
 
+(define-map challenge-records
+    uint
+    {
+        badge-id: uint,
+        challenger: principal,
+        original-auditor: principal,
+        challenge-reason: (string-ascii 500),
+        challenged-score: uint,
+        proposed-score: uint,
+        challenge-date: uint,
+        challenge-deadline: uint,
+        status: uint,
+        resolver: (optional principal),
+        final-score: (optional uint),
+        resolution-date: (optional uint),
+    }
+)
+
+(define-map dispute-votes
+    {
+        challenge-id: uint,
+        voter: principal,
+    }
+    {
+        vote: uint,
+        vote-weight: uint,
+        vote-date: uint,
+    }
+)
+
 (define-read-only (get-last-token-id)
     (ok (var-get last-badge-id))
 )
@@ -110,6 +147,28 @@
 
 (define-read-only (get-total-audits)
     (ok (var-get total-audits))
+)
+
+(define-read-only (get-challenge-record (challenge-id uint))
+    (map-get? challenge-records challenge-id)
+)
+
+(define-read-only (get-challenge-vote
+        (challenge-id uint)
+        (voter principal)
+    )
+    (map-get? dispute-votes {
+        challenge-id: challenge-id,
+        voter: voter,
+    })
+)
+
+(define-read-only (get-challenge-period)
+    (ok (var-get challenge-period))
+)
+
+(define-read-only (get-last-challenge-id)
+    (ok (var-get last-challenge-id))
 )
 
 (define-read-only (is-authorized-auditor (auditor principal))
@@ -351,5 +410,175 @@
         (conduct-audit company new-eco-score (get audit-type old-audit)
             (get badge-type old-audit)
         )
+    )
+)
+
+(define-public (challenge-audit-result
+        (badge-id uint)
+        (challenge-reason (string-ascii 500))
+        (proposed-score uint)
+    )
+    (let (
+            (badge-info (unwrap! (map-get? badge-metadata badge-id) ERR-TOKEN-NOT-FOUND))
+            (audit-record (unwrap! (map-get? audit-records badge-id) ERR-TOKEN-NOT-FOUND))
+            (challenge-id (+ (var-get last-challenge-id) u1))
+            (current-block burn-block-height)
+            (challenge-deadline (+ current-block (var-get challenge-period)))
+        )
+        (asserts! (is-eq tx-sender (get company badge-info)) ERR-NOT-BADGE-OWNER)
+        (asserts! (<= proposed-score u100) ERR-INVALID-SCORE)
+        (asserts! (<= (len challenge-reason) u500) ERR-INVALID-CHALLENGE)
+        (asserts!
+            (< current-block
+                (+ (get audit-date audit-record) (var-get challenge-period))
+            )
+            ERR-CHALLENGE-EXPIRED
+        )
+
+        (map-set challenge-records challenge-id {
+            badge-id: badge-id,
+            challenger: tx-sender,
+            original-auditor: (get auditor audit-record),
+            challenge-reason: challenge-reason,
+            challenged-score: (get eco-score audit-record),
+            proposed-score: proposed-score,
+            challenge-date: current-block,
+            challenge-deadline: challenge-deadline,
+            status: u0,
+            resolver: none,
+            final-score: none,
+            resolution-date: none,
+        })
+
+        (var-set last-challenge-id challenge-id)
+        (ok challenge-id)
+    )
+)
+
+(define-public (vote-on-challenge
+        (challenge-id uint)
+        (vote uint)
+    )
+    (let (
+            (challenge-record (unwrap! (map-get? challenge-records challenge-id)
+                ERR-CHALLENGE-NOT-FOUND
+            ))
+            (auditor-info (unwrap! (map-get? auditors tx-sender) ERR-AUDITOR-NOT-FOUND))
+            (current-block burn-block-height)
+        )
+        (asserts! (is-authorized-auditor tx-sender) ERR-UNAUTHORIZED)
+        (asserts! (< current-block (get challenge-deadline challenge-record))
+            ERR-CHALLENGE-EXPIRED
+        )
+        (asserts! (is-eq (get status challenge-record) u0)
+            ERR-CHALLENGE-ALREADY-RESOLVED
+        )
+        (asserts! (or (is-eq vote u1) (is-eq vote u2)) ERR-INVALID-CHALLENGE)
+
+        (map-set dispute-votes {
+            challenge-id: challenge-id,
+            voter: tx-sender,
+        } {
+            vote: vote,
+            vote-weight: (get reputation auditor-info),
+            vote-date: current-block,
+        })
+        (ok true)
+    )
+)
+
+(define-public (resolve-challenge (challenge-id uint))
+    (let (
+            (challenge-record (unwrap! (map-get? challenge-records challenge-id)
+                ERR-CHALLENGE-NOT-FOUND
+            ))
+            (current-block burn-block-height)
+            (badge-id (get badge-id challenge-record))
+            (audit-record (unwrap! (map-get? audit-records badge-id) ERR-TOKEN-NOT-FOUND))
+            (badge-info (unwrap! (map-get? badge-metadata badge-id) ERR-TOKEN-NOT-FOUND))
+        )
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+        (asserts! (>= current-block (get challenge-deadline challenge-record))
+            ERR-CHALLENGE-EXPIRED
+        )
+        (asserts! (is-eq (get status challenge-record) u0)
+            ERR-CHALLENGE-ALREADY-RESOLVED
+        )
+
+        (let (
+                (vote-result (calculate-challenge-outcome challenge-id))
+                (final-score (if (is-eq vote-result u1)
+                    (get proposed-score challenge-record)
+                    (get challenged-score challenge-record)
+                ))
+            )
+            (map-set challenge-records challenge-id
+                (merge challenge-record {
+                    status: vote-result,
+                    resolver: (some tx-sender),
+                    final-score: (some final-score),
+                    resolution-date: (some current-block),
+                })
+            )
+
+            (if (is-eq vote-result u1)
+                (begin
+                    (map-set audit-records badge-id
+                        (merge audit-record { eco-score: final-score })
+                    )
+                    (map-set badge-metadata badge-id
+                        (merge badge-info {
+                            eco-score: final-score,
+                            badge-level: (calculate-certification-level final-score),
+                        })
+                    )
+                )
+                true
+            )
+            (ok vote-result)
+        )
+    )
+)
+
+(define-private (calculate-challenge-outcome (challenge-id uint))
+    (let ((support-votes (fold count-challenge-votes (list tx-sender) {
+            challenge-id: challenge-id,
+            support-weight: u0,
+            oppose-weight: u0,
+        })))
+        (if (> (get support-weight support-votes)
+                (get oppose-weight support-votes)
+            )
+            u1
+            u2
+        )
+    )
+)
+
+(define-private (count-challenge-votes
+        (voter principal)
+        (accumulator {
+            challenge-id: uint,
+            support-weight: uint,
+            oppose-weight: uint,
+        })
+    )
+    (match (map-get? dispute-votes {
+        challenge-id: (get challenge-id accumulator),
+        voter: voter,
+    })
+        vote-data
+        {
+            challenge-id: (get challenge-id accumulator),
+            support-weight: (if (is-eq (get vote vote-data) u1)
+                (+ (get support-weight accumulator) (get vote-weight vote-data))
+                (get support-weight accumulator)
+            ),
+            oppose-weight: (if (is-eq (get vote vote-data) u2)
+                (+ (get oppose-weight accumulator) (get vote-weight vote-data))
+                (get oppose-weight accumulator)
+            ),
+        }
+        accumulator
     )
 )

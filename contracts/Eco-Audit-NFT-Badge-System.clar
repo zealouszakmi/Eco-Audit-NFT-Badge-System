@@ -18,11 +18,18 @@
 (define-constant ERR-CHALLENGE-ALREADY-RESOLVED (err u111))
 (define-constant ERR-INVALID-CHALLENGE (err u112))
 (define-constant ERR-NOT-BADGE-OWNER (err u113))
+(define-constant ERR-BADGE-ALREADY-STAKED (err u114))
+(define-constant ERR-BADGE-NOT-STAKED (err u115))
+(define-constant ERR-INSUFFICIENT-REWARDS (err u116))
+(define-constant ERR-STAKING-LOCKED (err u117))
 
 (define-data-var last-badge-id uint u0)
 (define-data-var total-audits uint u0)
 (define-data-var last-challenge-id uint u0)
 (define-data-var challenge-period uint u1008)
+(define-data-var total-staked-badges uint u0)
+(define-data-var reward-pool uint u100000)
+(define-data-var staking-lock-period uint u144)
 
 (define-map auditors
     principal
@@ -108,6 +115,26 @@
         vote: uint,
         vote-weight: uint,
         vote-date: uint,
+    }
+)
+
+(define-map staked-badges
+    uint
+    {
+        staker: principal,
+        stake-date: uint,
+        eco-score: uint,
+        last-reward-claim: uint,
+        total-rewards-earned: uint,
+    }
+)
+
+(define-map staker-info
+    principal
+    {
+        total-staked: uint,
+        total-rewards: uint,
+        active-stakes: (list 50 uint),
     }
 )
 
@@ -367,6 +394,14 @@
     )
 )
 
+(define-public (replenish-reward-pool (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+        (var-set reward-pool (+ (var-get reward-pool) amount))
+        (ok true)
+    )
+)
+
 (define-public (burn-expired-badge (badge-id uint))
     (let (
             (badge-info (unwrap! (map-get? badge-metadata badge-id) ERR-TOKEN-NOT-FOUND))
@@ -391,6 +426,49 @@
 (define-read-only (get-company-certification-level (company principal))
     (match (map-get? company-stats company)
         stats (get certification-level stats)
+        u0
+    )
+)
+
+(define-read-only (get-stake-info (badge-id uint))
+    (map-get? staked-badges badge-id)
+)
+
+(define-read-only (get-staker-info (staker principal))
+    (map-get? staker-info staker)
+)
+
+(define-read-only (is-badge-staked (badge-id uint))
+    (is-some (map-get? staked-badges badge-id))
+)
+
+(define-read-only (get-total-staked-badges)
+    (ok (var-get total-staked-badges))
+)
+
+(define-read-only (get-reward-pool)
+    (ok (var-get reward-pool))
+)
+
+(define-read-only (get-staking-lock-period)
+    (ok (var-get staking-lock-period))
+)
+
+(define-read-only (calculate-staking-reward
+        (badge-id uint)
+        (current-block uint)
+    )
+    (match (map-get? staked-badges badge-id)
+        stake-info (let (
+                (blocks-staked (- current-block (get last-reward-claim stake-info)))
+                (eco-score (get eco-score stake-info))
+                (base-reward (/ (* eco-score blocks-staked) u1000))
+            )
+            (if (> eco-score u80)
+                (* base-reward u2)
+                base-reward
+            )
+        )
         u0
     )
 )
@@ -580,5 +658,118 @@
             ),
         }
         accumulator
+    )
+)
+
+(define-public (stake-badge (badge-id uint))
+    (let (
+            (badge-owner (unwrap! (nft-get-owner? eco-audit-badge badge-id)
+                ERR-TOKEN-NOT-FOUND
+            ))
+            (badge-info (unwrap! (map-get? badge-metadata badge-id) ERR-TOKEN-NOT-FOUND))
+            (current-block burn-block-height)
+        )
+        (begin
+            (asserts! (is-eq tx-sender badge-owner) ERR-NOT-TOKEN-OWNER)
+            (asserts! (is-badge-valid badge-id) ERR-UNAUTHORIZED)
+            (asserts! (is-none (map-get? staked-badges badge-id))
+                ERR-BADGE-ALREADY-STAKED
+            )
+
+            (map-set staked-badges badge-id {
+                staker: tx-sender,
+                stake-date: current-block,
+                eco-score: (get eco-score badge-info),
+                last-reward-claim: current-block,
+                total-rewards-earned: u0,
+            })
+
+            (let ((current-staker-info (default-to {
+                    total-staked: u0,
+                    total-rewards: u0,
+                    active-stakes: (list),
+                }
+                    (map-get? staker-info tx-sender)
+                )))
+                (map-set staker-info tx-sender {
+                    total-staked: (+ (get total-staked current-staker-info) u1),
+                    total-rewards: (get total-rewards current-staker-info),
+                    active-stakes: (unwrap!
+                        (as-max-len?
+                            (append (get active-stakes current-staker-info)
+                                badge-id
+                            )
+                            u50
+                        )
+                        ERR-UNAUTHORIZED
+                    ),
+                })
+            )
+
+            (var-set total-staked-badges (+ (var-get total-staked-badges) u1))
+            (ok true)
+        )
+    )
+)
+
+(define-public (unstake-badge (badge-id uint))
+    (let (
+            (stake-info (unwrap! (map-get? staked-badges badge-id) ERR-BADGE-NOT-STAKED))
+            (current-block burn-block-height)
+            (lock-period (var-get staking-lock-period))
+        )
+        (begin
+            (asserts! (is-eq tx-sender (get staker stake-info))
+                ERR-NOT-TOKEN-OWNER
+            )
+            (asserts!
+                (>= current-block (+ (get stake-date stake-info) lock-period))
+                ERR-STAKING-LOCKED
+            )
+
+            (let ((current-staker-info (unwrap! (map-get? staker-info tx-sender) ERR-AUDITOR-NOT-FOUND)))
+                (map-set staker-info tx-sender {
+                    total-staked: (- (get total-staked current-staker-info) u1),
+                    total-rewards: (get total-rewards current-staker-info),
+                    active-stakes: (list),
+                })
+            )
+
+            (map-delete staked-badges badge-id)
+            (var-set total-staked-badges (- (var-get total-staked-badges) u1))
+            (ok true)
+        )
+    )
+)
+
+(define-public (claim-staking-rewards (badge-id uint))
+    (let (
+            (stake-info (unwrap! (map-get? staked-badges badge-id) ERR-BADGE-NOT-STAKED))
+            (current-block burn-block-height)
+            (rewards (calculate-staking-reward badge-id current-block))
+        )
+        (begin
+            (asserts! (is-eq tx-sender (get staker stake-info))
+                ERR-NOT-TOKEN-OWNER
+            )
+            (asserts! (> rewards u0) ERR-INSUFFICIENT-REWARDS)
+            (asserts! (>= (var-get reward-pool) rewards) ERR-INSUFFICIENT-REWARDS)
+
+            (map-set staked-badges badge-id
+                (merge stake-info {
+                    last-reward-claim: current-block,
+                    total-rewards-earned: (+ (get total-rewards-earned stake-info) rewards),
+                })
+            )
+
+            (let ((current-staker-info (unwrap! (map-get? staker-info tx-sender) ERR-AUDITOR-NOT-FOUND)))
+                (map-set staker-info tx-sender
+                    (merge current-staker-info { total-rewards: (+ (get total-rewards current-staker-info) rewards) })
+                )
+            )
+
+            (var-set reward-pool (- (var-get reward-pool) rewards))
+            (ok rewards)
+        )
     )
 )

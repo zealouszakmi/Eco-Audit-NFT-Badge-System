@@ -22,6 +22,7 @@
 (define-constant ERR-BADGE-NOT-STAKED (err u115))
 (define-constant ERR-INSUFFICIENT-REWARDS (err u116))
 (define-constant ERR-STAKING-LOCKED (err u117))
+(define-constant ERR-NOT-APPROVED (err u118))
 
 (define-data-var last-badge-id uint u0)
 (define-data-var total-audits uint u0)
@@ -136,6 +137,14 @@
         total-rewards: uint,
         active-stakes: (list 50 uint),
     }
+)
+
+(define-map operator-approvals
+    {
+        owner: principal,
+        operator: principal,
+    }
+    { approved: bool }
 )
 
 (define-read-only (get-last-token-id)
@@ -473,6 +482,19 @@
     )
 )
 
+(define-read-only (is-approved-operator
+        (owner principal)
+        (operator principal)
+    )
+    (match (map-get? operator-approvals {
+        owner: owner,
+        operator: operator,
+    })
+        data (get approved data)
+        false
+    )
+)
+
 (define-public (renew-badge
         (old-badge-id uint)
         (new-eco-score uint)
@@ -770,6 +792,37 @@
 
             (var-set reward-pool (- (var-get reward-pool) rewards))
             (ok rewards)
+        )
+    )
+)
+
+(define-public (set-operator-approval
+        (operator principal)
+        (approved bool)
+    )
+    (begin
+        (map-set operator-approvals {
+            owner: tx-sender,
+            operator: operator,
+        } { approved: approved }
+        )
+        (ok approved)
+    )
+)
+
+(define-public (operator-transfer
+        (token-id uint)
+        (owner principal)
+        (recipient principal)
+    )
+    (let ((owner-of (unwrap! (nft-get-owner? eco-audit-badge token-id) ERR-TOKEN-NOT-FOUND)))
+        (begin
+            (asserts! (is-eq owner-of owner) ERR-NOT-TOKEN-OWNER)
+            (asserts!
+                (or (is-eq tx-sender owner) (is-approved-operator owner tx-sender))
+                ERR-NOT-APPROVED
+            )
+            (nft-transfer? eco-audit-badge token-id owner recipient)
         )
     )
 )

@@ -79,6 +79,11 @@
     }
 )
 
+(define-map company-badge-index
+    principal
+    { badge-ids: (list 100 uint) }
+)
+
 (define-map badge-types
     uint
     {
@@ -175,6 +180,10 @@
 
 (define-read-only (get-company-stats (company principal))
     (map-get? company-stats company)
+)
+
+(define-read-only (get-company-badge-ids (company principal))
+    (map-get? company-badge-index company)
 )
 
 (define-read-only (get-badge-type (type-id uint))
@@ -326,6 +335,7 @@
             auditor: auditor,
         })
 
+        (add-company-badge company badge-id)
         (update-auditor-stats auditor)
         (update-company-stats company eco-score audit-date)
         (var-set last-badge-id badge-id)
@@ -400,6 +410,30 @@
                 (get highest-score current-stats)
             )),
         })
+    )
+)
+
+(define-private (add-company-badge
+        (company principal)
+        (badge-id uint)
+    )
+    (let (
+            (existing (map-get? company-badge-index company))
+            (empty-index { badge-ids: (list) })
+        )
+        (let (
+                (current-index (default-to empty-index existing))
+                (current-badge-ids (get badge-ids current-index))
+                (maybe-badge-ids (as-max-len? (append current-badge-ids badge-id) u100))
+            )
+            (match maybe-badge-ids
+                new-badge-ids (begin
+                    (map-set company-badge-index company { badge-ids: new-badge-ids })
+                    true
+                )
+                false
+            )
+        )
     )
 )
 
